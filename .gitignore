@@ -1,0 +1,16 @@
+# Default deny. An explicit exception is required for every public source file.
+/*
+!/.gitignore
+!/.githooks/
+/.githooks/*
+!/.githooks/pre-commit
+!/README.md
+!/workbuddy/
+/workbuddy/*
+!/workbuddy/test_receipt.py
+!/workbuddy/skills/
+/workbuddy/skills/*
+!/workbuddy/skills/huoze-0209/
+/workbuddy/skills/huoze-0209/*
+!/workbuddy/skills/huoze-0209/pilot.py
+!/workbuddy/skills/huoze-0209/receipt.py
