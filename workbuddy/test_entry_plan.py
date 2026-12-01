@@ -87,6 +87,46 @@ class EntryPlanTest(unittest.TestCase):
                 self.assertEqual(result["status"], "blocked")
                 self.assertEqual(result["problems"], [{"reason": reason}])
 
+    def test_required_alternative_uses_sourced_editable_date(self):
+        team, contact, start, optional = self.snapshot["controls"]
+        start.update(required=False, editable=True)
+        self.snapshot["expected_required"] = ["team", "contact"]
+        self.snapshot["required_one_of"] = [["start", "marketing"]]
+        self.snapshot["evidence"].pop("marketing")
+        planned = plan(self.snapshot)
+        self.assertEqual(planned["status"], "ready")
+        self.assertEqual(planned["actions"][-1], {
+            "key": "start", "ref": "visible-start", "operation": "replace", "value": "2031-12-04",
+        })
+        self.assertEqual(planned["skipped_optional"], ["marketing"])
+        self.snapshot["evidence"].pop("start")
+        blocked = plan(self.snapshot)
+        self.assertEqual(blocked["problems"], [
+            {"keys": ["start", "marketing"], "reason": "conditional_required_missing"},
+        ])
+        self.assertEqual(blocked["actions"], [])
+
+    def test_required_alternative_preserves_already_verified_member(self):
+        _, _, start, optional = self.snapshot["controls"]
+        start["required"] = False
+        self.snapshot["expected_required"].remove("start")
+        self.snapshot["required_one_of"] = [["start", "marketing"]]
+        self.snapshot["evidence"]["marketing"]["value"] = optional["current"]
+        planned = plan(self.snapshot)
+        self.assertEqual(planned["checks"]["marketing"], "system default")
+        self.assertEqual(planned["skipped_optional"], ["start"])
+        self.assertNotIn("marketing", [action["key"] for action in planned["actions"]])
+
+    def test_required_alternative_falls_back_from_unusable_first_choice(self):
+        start = self.snapshot["controls"][2]
+        start.update(required=False, calendar=False)
+        self.snapshot["expected_required"].remove("start")
+        self.snapshot["required_one_of"] = [["start", "marketing"]]
+        result = plan(self.snapshot)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["actions"][-1]["key"], "marketing")
+        self.assertEqual(result["skipped_optional"], ["start"])
+
 
 if __name__ == "__main__":
     unittest.main()
