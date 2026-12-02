@@ -1,4 +1,4 @@
-"""Plan one form section from observed controls and documented values."""
+"""Assess required evidence and plan or verify one observed form section."""
 
 import argparse
 from collections import Counter
@@ -25,6 +25,50 @@ def sourced(item):
         and isinstance(item.get("source"), str)
         and bool(item["source"].strip())
     )
+
+
+def readiness(contract, evidence):
+    """Check the whole case against a separately approved field contract."""
+    if not isinstance(contract, dict) or not isinstance(evidence, dict):
+        return {"status": "blocked", "problems": [{"reason": "invalid_readiness_input"}]}
+    groups = {phase: contract.get(phase) for phase in ("before_save", "after_save")}
+    version = contract.get("version")
+    if not (
+        isinstance(version, str) and version.strip()
+        and all(isinstance(keys, list) and keys for keys in groups.values())
+        and all(isinstance(key, str) and key.strip() for keys in groups.values() for key in keys)
+    ):
+        return {"status": "blocked", "problems": [{"reason": "invalid_required_field_contract"}]}
+    keys = groups["before_save"] + groups["after_save"]
+    if len(set(keys)) != len(keys):
+        return {"status": "blocked", "problems": [{"reason": "duplicate_required_field"}]}
+    if evidence.get("contract_version") != version or not isinstance(evidence.get("fields"), dict):
+        return {"status": "blocked", "problems": [{"reason": "evidence_contract_mismatch"}]}
+
+    problems = []
+    pending = {phase: [] for phase in groups}
+    for phase, required in groups.items():
+        for key in required:
+            item = evidence["fields"].get(key)
+            state = item.get("status") if isinstance(item, dict) else None
+            if state in ("missing", "conflict"):
+                problems.append({"key": key, "reason": state})
+            elif not sourced(item):
+                problems.append({"key": key, "reason": "missing_sourced_value"})
+            elif state == "pending_system":
+                check = item.get("system_check")
+                if isinstance(check, str) and check.strip():
+                    pending[phase].append(key)
+                else:
+                    problems.append({"key": key, "reason": "missing_system_check"})
+            elif state != "verified":
+                problems.append({"key": key, "reason": "required_field_not_verified"})
+    status = "evidence_complete"
+    if problems:
+        status = "blocked"
+    elif pending["before_save"]:
+        status = "pending_before_save"
+    return {"status": status, "problems": problems, "pending_system": pending}
 
 
 def check_control(control, item, references):
@@ -159,12 +203,23 @@ def verify(result, observed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["plan", "verify"])
+    parser.add_argument("mode", choices=["plan", "verify", "readiness"])
     parser.add_argument("input", type=Path)
+    parser.add_argument("--contract", type=Path, help="Required-field contract for readiness mode")
     args = parser.parse_args()
+    if (args.mode == "readiness") != (args.contract is not None):
+        parser.error("Provide --contract only in readiness mode")
     data = json.loads(args.input.read_text(encoding="utf-8-sig"))
-    result = plan(data) if args.mode == "plan" else verify(data["plan"], data["observed"])
+    if args.mode == "readiness":
+        contract = json.loads(args.contract.read_text(encoding="utf-8-sig"))
+        result = readiness(contract, data)
+    elif args.mode == "plan":
+        result = plan(data)
+    else:
+        result = verify(data["plan"], data["observed"])
     print(json.dumps(result, ensure_ascii=False))
+    if args.mode == "readiness" and result["status"] != "evidence_complete":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
