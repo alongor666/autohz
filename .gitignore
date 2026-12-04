@@ -14,6 +14,8 @@
 /workbuddy/*
 !/workbuddy/test_receipt.py
 !/workbuddy/test_entry_plan.py
+!/workbuddy/test_package_check.py
+!/workbuddy/package_check.py
 !/workbuddy/skills/
 /workbuddy/skills/*
 !/workbuddy/skills/huoze-0209/
