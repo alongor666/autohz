@@ -1,0 +1,207 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from zipfile import ZIP_DEFLATED, ZipFile
+
+sys.path.insert(0, str(Path(__file__).parent))
+from package_check import check, check_expert, check_project, main
+
+
+MANIFEST = {
+    "name": "synthetic-entry",
+    "version": "0.2.0",
+    "agentName": "synthetic-agent",
+    "agents": ["./agents/agent.md"],
+    "avatar": "avatar.png",
+}
+COMPONENTS = {
+    "agents/agent.md": "# agent\n",
+    "skills/demo/SKILL.md": "version: 0.2.0\n",
+    "skills/demo/notes.md": "synthetic notes\n",
+}
+
+
+def write_zip(path, entries):
+    with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return path
+
+
+class PackageCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = TemporaryDirectory()
+        self.root = Path(self.directory.name)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def expert(self, manifest=None, extra=None, name="synthetic-entry-expert-0.2.0.zip"):
+        entries = {
+            ".codebuddy-plugin/plugin.json": json.dumps(manifest or MANIFEST),
+            "README.md": "see [skill](skills/demo/SKILL.md)\n",
+            "avatar.png": b"synthetic avatar",
+            **COMPONENTS,
+        }
+        entries.update(extra or {})
+        return write_zip(self.root / name, entries)
+
+    def project(self, entries=None, name="synthetic-entry-project-0.2.0.zip"):
+        mirrored = {f".codebuddy/{path}": content for path, content in COMPONENTS.items()}
+        return write_zip(self.root / name, {
+            "AGENTS.md": "# project\n",
+            "README.md": "see [skill](.codebuddy/skills/demo/SKILL.md)\n",
+            **mirrored,
+            **(entries or {}),
+        })
+
+    def reasons(self, result):
+        return [problem["reason"] for problem in result["problems"]]
+
+    def test_matching_archives_pass(self):
+        result = check(self.expert(), self.project(), "0.2.0")
+        self.assertEqual(result, {"status": "ok", "problems": []})
+
+    def test_expert_alone_reports_declared_and_readme_gaps(self):
+        expert = write_zip(self.root / "synthetic-entry-expert-0.2.0.zip", {
+            ".codebuddy-plugin/plugin.json": json.dumps(MANIFEST),
+        })
+        self.assertEqual(self.reasons(check_expert(expert)),
+                         ["missing_declared_file", "missing_declared_file", "missing_readme"])
+
+    def test_version_must_agree_with_option_and_filename(self):
+        self.assertEqual(self.reasons(check_expert(self.expert(), "0.3.0")), ["version_mismatch"])
+        renamed = self.expert(name="synthetic-entry-expert-0.2.1.zip")
+        self.assertEqual(self.reasons(check_expert(renamed)), ["filename_version_mismatch"])
+
+    def test_invalid_manifest_is_reported_not_raised(self):
+        expert = write_zip(self.root / "synthetic-entry-expert-0.2.0.zip", {
+            ".codebuddy-plugin/plugin.json": "{not json",
+        })
+        self.assertEqual(self.reasons(check_expert(expert)), ["invalid_manifest"])
+        missing_version = write_zip(self.root / "synthetic-entry-expert-0.2.0.zip", {
+            ".codebuddy-plugin/plugin.json": json.dumps({**MANIFEST, "version": ""}),
+        })
+        self.assertEqual(self.reasons(check_expert(missing_version)), ["invalid_manifest_field"])
+
+    def test_unreadable_archive_is_reported(self):
+        broken = self.root / "broken.zip"
+        broken.write_bytes(b"not a zip")
+        self.assertEqual(self.reasons(check_expert(broken)), ["unreadable_archive"])
+        self.assertEqual(self.reasons(check_project(broken)), ["unreadable_archive"])
+
+    def test_project_reports_missing_and_diverged_mirrors(self):
+        diverged = self.project({
+            ".codebuddy/agents/agent.md": "# agent\n",
+            ".codebuddy/skills/demo/SKILL.md": "version: 0.1.0\n",
+            ".codebuddy/skills/demo/notes.md": "synthetic notes\n",
+        })
+        self.assertEqual(self.reasons(check_project(diverged, self.expert())),
+                         ["diverged_mirror_file"])
+        orphan = self.project({**{f".codebuddy/{path}": content for path, content in COMPONENTS.items()},
+                               ".codebuddy/skills/gone.md": "stale\n"})
+        self.assertEqual(self.reasons(check_project(orphan, self.expert())), ["orphan_mirror_file"])
+
+    def test_project_without_expert_only_checks_itself(self):
+        self.assertEqual(check_project(self.project()), {"status": "ok", "problems": []})
+        unrewritten = write_zip(self.root / "synthetic-entry-project-0.2.0.zip", {
+            "AGENTS.md": "# project\n",
+            "README.md": "see [skill](skills/demo/SKILL.md)\n",
+        })
+        self.assertEqual(self.reasons(check_project(unrewritten)), ["unrewritten_readme_link"])
+        unlinked = write_zip(self.root / "synthetic-entry-project-0.2.0.zip", {
+            "AGENTS.md": "# project\n",
+            "README.md": "no links here\n",
+        })
+        self.assertEqual(self.reasons(check_project(unlinked)), ["unrewritten_readme_link"])
+
+    def test_missing_component_in_project_is_reported(self):
+        project = write_zip(self.root / "synthetic-entry-project-0.2.0.zip", {
+            "AGENTS.md": "# project\n",
+            "README.md": "see [skill](.codebuddy/skills/demo/SKILL.md)\n",
+            ".codebuddy/agents/agent.md": "# agent\n",
+        })
+        self.assertEqual(self.reasons(check_project(project, self.expert())),
+                         ["missing_mirror_file", "missing_mirror_file"])
+
+    def test_project_only_files_are_not_mirror_problems(self):
+        project = self.project({
+            ".codebuddy/commands/check.md": "---\ndescription: synthetic\n---\n",
+            "flow-reference.html": "<html></html>",
+        })
+        self.assertEqual(check_project(project, self.expert()), {"status": "ok", "problems": []})
+
+    def test_broken_expert_does_not_hide_project_problems(self):
+        broken = self.root / "broken-expert.zip"
+        broken.write_bytes(b"not a zip")
+        project = write_zip(self.root / "synthetic-entry-project-0.2.0.zip", {
+            "README.md": "no links here\n",
+        })
+        self.assertEqual(self.reasons(check(broken, project)),
+                         ["unreadable_archive", "missing_project_file", "unrewritten_readme_link"])
+
+    def test_unreadable_expert_does_not_invent_mirror_gaps(self):
+        expert = write_zip(self.root / "synthetic-entry-expert-0.2.0.zip", {
+            "README.md": "see [skill](skills/demo/SKILL.md)\n",
+            "avatar.png": b"synthetic avatar",
+            **COMPONENTS,
+        })
+        reasons = self.reasons(check(expert, self.project()))
+        self.assertIn("missing_manifest", reasons)
+        self.assertNotIn("missing_mirror_file", reasons)
+        self.assertEqual(reasons[-1], "missing_manifest")
+
+    def test_unsupported_compression_is_reported(self):
+        expert = self.expert()
+        data = bytearray(expert.read_bytes())
+        for signature, offset in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):
+            index = 0
+            while True:
+                index = data.find(signature, index)
+                if index < 0:
+                    break
+                data[index + offset:index + offset + 2] = (99).to_bytes(2, "little")
+                index += 4
+        expert.write_bytes(bytes(data))
+        self.assertEqual(self.reasons(check_expert(expert)), ["unreadable_archive"])
+
+    def test_directory_entries_are_not_mirror_problems(self):
+        project = self.project({".codebuddy/skills/": b"", ".codebuddy/skills/demo/": b""})
+        self.assertEqual(check_project(project, self.expert()), {"status": "ok", "problems": []})
+
+    def test_cli_exit_codes_follow_status(self):
+        expert, project = self.expert(), self.project()
+        ok = subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "package_check.py"),
+             str(expert), str(project), "--expect-version", "0.2.0"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ok.returncode, 0)
+        self.assertEqual(json.loads(ok.stdout)["status"], "ok")
+        bad = subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "package_check.py"),
+             str(expert), "--expect-version", "0.3.0"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad.returncode, 1)
+        self.assertEqual(json.loads(bad.stdout)["status"], "problems")
+
+    def test_main_reports_problems_in_stdout(self):
+        empty = write_zip(self.root / "synthetic-entry-expert-0.2.0.zip", {})
+        output = self.root / "stdout.txt"
+        with open(output, "w", encoding="utf-8") as handle:
+            original, sys.stdout = sys.stdout, handle
+            try:
+                code = main([str(empty)])
+            finally:
+                sys.stdout = original
+        self.assertEqual(code, 1)
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(payload["problems"][0]["reason"], "missing_manifest")
+
+
+if __name__ == "__main__":
+    unittest.main()
