@@ -1,9 +1,12 @@
-import sys
+import json
 from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent / "skills" / "huoze-0209"))
-from entry_plan import plan, verify
+from entry_plan import plan, readiness, verify
 
 
 class EntryPlanTest(unittest.TestCase):
@@ -126,6 +129,77 @@ class EntryPlanTest(unittest.TestCase):
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["actions"][-1]["key"], "marketing")
         self.assertEqual(result["skipped_optional"], ["start"])
+
+
+class ReadinessTest(unittest.TestCase):
+    def setUp(self):
+        self.contract = {"version": "synthetic-v1", "before_save": ["team"], "after_save": ["rate", "vehicle"]}
+        self.evidence = {
+            "contract_version": "synthetic-v1",
+            "fields": {
+                key: {"status": "verified", "value": "example", "source": "synthetic document p.1"}
+                for key in ("team", "rate", "vehicle")
+            },
+        }
+
+    def test_missing_after_save_and_conflict_are_reported_together(self):
+        self.evidence["fields"]["team"]["status"] = "conflict"
+        del self.evidence["fields"]["rate"]
+        result = readiness(self.contract, self.evidence)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["problems"], [
+            {"key": "team", "reason": "conflict"},
+            {"key": "rate", "reason": "missing_sourced_value"},
+        ])
+
+    def test_pending_system_fields_are_grouped_by_when_they_can_be_checked(self):
+        for key in ("team", "vehicle"):
+            self.evidence["fields"][key].update(status="pending_system", system_check="Read unique system option")
+        first = readiness(self.contract, self.evidence)
+        self.assertEqual(first["status"], "pending_before_save")
+        self.assertEqual(first["pending_system"], {"before_save": ["team"], "after_save": ["vehicle"]})
+        self.evidence["fields"]["team"]["status"] = "verified"
+        second = readiness(self.contract, self.evidence)
+        self.assertEqual(second["status"], "evidence_complete")
+        self.assertEqual(second["pending_system"]["after_save"], ["vehicle"])
+
+    def test_pending_requires_source_value_and_concrete_readback(self):
+        self.evidence["fields"]["team"]["source"] = ""
+        self.evidence["fields"]["vehicle"]["status"] = "pending_system"
+        result = readiness(self.contract, self.evidence)
+        self.assertEqual(result["problems"], [
+            {"key": "team", "reason": "missing_sourced_value"},
+            {"key": "vehicle", "reason": "missing_system_check"},
+        ])
+
+    def test_wrong_contract_version_and_duplicate_required_keys_fail_closed(self):
+        self.evidence["contract_version"] = "synthetic-old"
+        self.assertEqual(readiness(self.contract, self.evidence)["problems"],
+                         [{"reason": "evidence_contract_mismatch"}])
+        self.contract["after_save"].append("team")
+        self.assertEqual(readiness(self.contract, self.evidence)["problems"],
+                         [{"reason": "duplicate_required_field"}])
+
+    def test_empty_later_stage_cannot_bypass_document_checks(self):
+        self.contract["after_save"] = []
+        self.assertEqual(readiness(self.contract, self.evidence),
+                         {"status": "blocked", "problems": [{"reason": "invalid_required_field_contract"}]})
+
+    def test_cli_does_not_exit_success_when_evidence_is_missing(self):
+        with TemporaryDirectory() as directory:
+            contract = Path(directory) / "contract.json"
+            evidence = Path(directory) / "evidence.json"
+            contract.write_text(json.dumps(self.contract), encoding="utf-8")
+            del self.evidence["fields"]["rate"]
+            evidence.write_text(json.dumps(self.evidence), encoding="utf-8")
+            command = [sys.executable, str(Path(__file__).parent / "skills/huoze-0209/entry_plan.py"),
+                       "readiness", str(evidence), "--contract", str(contract)]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)["status"], "blocked")
+            no_rules = subprocess.run(command[:-2], capture_output=True, text=True, check=False)
+            self.assertEqual(no_rules.returncode, 2)
+            self.assertIn("--contract", no_rules.stderr)
 
 
 if __name__ == "__main__":
