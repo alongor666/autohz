@@ -229,6 +229,84 @@ class PackageCheckTest(unittest.TestCase):
                          ["undeclared_entry_encoding", "duplicate_entry_name"])
         self.assertEqual(names, {"a/字段.md": "a/字段.md"})
 
+    def test_declared_inventory_catches_missing_and_stray_files(self):
+        declared = [*COMPONENTS, "skills/demo/absent.md"]
+        stray = self.expert(extra={".DS_Store": b"junk"})
+        self.assertEqual(self.reasons(check_expert(stray, components=declared)),
+                         ["missing_component", "stray_file"])
+        clean = self.expert()
+        self.assertEqual(self.reasons(check_expert(clean, components=list(COMPONENTS))), [])
+
+    def test_declared_inventory_reaches_a_lone_project_archive(self):
+        project = self.project()
+        self.assertEqual(
+            self.reasons(check_project(project, components=[*COMPONENTS, "skills/demo/absent.md"])),
+            ["missing_mirror_file"],
+        )
+
+    def test_declared_inventory_is_read_from_a_file(self):
+        components = self.root / "components.json"
+        components.write_text(json.dumps([*COMPONENTS, "skills/demo/absent.md", "./skills/demo/absent.md"]),
+                              encoding="utf-8")
+        expert, project = self.expert(), self.project()
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "package_check.py"),
+             str(expert), str(project), "--components", str(components)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        # The expert inventory already reports the gap; the project is not asked twice.
+        self.assertEqual(self.reasons(json.loads(result.stdout)), ["missing_component"])
+        broken = self.root / "broken-components.json"
+        broken.write_text("{\"not\": \"a list\"}", encoding="utf-8")
+        rejected = subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "package_check.py"),
+             str(expert), "--components", str(broken)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(rejected.returncode, 2)
+
+    def test_declared_inventory_is_normalized_for_api_callers(self):
+        expert = self.expert()
+        loose = ["./agents/agent.md", *COMPONENTS, "skills/demo/notes.md"]
+        self.assertEqual(check_expert(expert, components=loose), {"status": "ok", "problems": []})
+        self.assertEqual(check_expert(expert, components=[]), {"status": "ok", "problems": []})
+
+    def test_directory_entries_are_not_stray_files(self):
+        expert = self.expert(extra={"skills/": b"", "skills/demo/": b""})
+        self.assertEqual(check_expert(expert, components=list(COMPONENTS)),
+                         {"status": "ok", "problems": []})
+
+    def test_declared_inventory_also_scans_a_lone_project_mirror(self):
+        project = self.project({".codebuddy/skills/demo/extra.md": "stale\n"})
+        self.assertEqual(self.reasons(check_project(project, components=list(COMPONENTS))),
+                         ["orphan_mirror_file"])
+
+    def test_component_file_must_be_a_non_empty_list(self):
+        expert = self.expert()
+        cases = {"absent.json": None, "empty.json": "[]", "mixed.json": "[1]",
+                 "object.json": "{}"}
+        for name, content in cases.items():
+            path = self.root / name
+            if content is not None:
+                path.write_text(content, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).parent / "package_check.py"),
+                 str(expert), "--components", str(path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2, name)
+
+    def test_cli_accepts_a_declared_inventory(self):
+        components = self.root / "components.json"
+        components.write_text(json.dumps(list(COMPONENTS)), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "package_check.py"),
+             str(self.expert()), str(self.project()), "--components", str(components)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_cli_exit_codes_follow_status(self):
         expert, project = self.expert(), self.project()
         ok = subprocess.run(

@@ -47,12 +47,16 @@ python3 workbuddy/skills/huoze-0209/pilot.py demo ./demo-output
 `package_check.py` 比对打好的专家包与项目包。两者由同一源树生成，差一处就是打包错误：漏了一个组件、带了旧副本、链接没改写。
 
 ```sh
-python3 workbuddy/package_check.py <专家包> [<项目包>] --expect-version <版本>
+python3 workbuddy/package_check.py <专家包> [<项目包>] [--expect-version <版本>] [--components <清单.json>]
 ```
 
 检查项：清单可读且 `name`、`version`、`agentName`、`avatar`、`agents` 齐全；清单声明的 agent 与头像、以及 `README.md` 都在包内；给了 `--expect-version` 时版本须与它和文件名后缀一致，不给则跳过这项；项目包含 `AGENTS.md` 与 `README.md`，README 链接已改写为 `.codebuddy/`；专家包每个组件在项目包 `.codebuddy/` 下逐字节相同，头像与 `README.md` 属于各自包的元数据，不参与镜像比对。镜像树中多出的文件报为残留，项目自用的根目录文档、镜像树外的命令桩和目录条目不报。只给一个包时只查该包自身。
 
-返回 `ok` 或 `problems`，有问题时退出码为 1。读不了的包、缺少或读不懂的清单、不支持的压缩方式均报为 `unreadable_archive` 一类问题，不抛异常；专家包无法比对时只做项目包自查，不报镜像差异。组件清单从包内实际条目得出，本仓不保存内部文件列表，因此检查器可直接用于未公开的专家包。
+给了 `--components <清单文件>` 时，额外按该 JSON 数组（组件相对路径，带 `./` 或重复项会被规范化）核对应带的文件：专家包少了报 `missing_component`，多出清单的文件报 `stray_file`，但清单自己、清单声明的头像、`.codebuddy-plugin/plugin.json`、`README.md` 与目录条目不算多出。单独检查项目包时同一清单用于核对 `.codebuddy/` 镜像：少了报 `missing_mirror_file`，镜像树里多出清单外的文件报 `orphan_mirror_file`。有专家包时由专家包那边报缺口，不重复报。清单为空、不是 JSON 数组或含空路径时按参数错误处理，退出码 2。
+
+不给清单时组件清单从包内实际条目得出，查不出「新增文件忘了加进打包清单」这类问题；给了清单则与清单为准，需清单与源树保持一致。两种情形本仓都不保存内部文件列表。
+
+返回 `ok` 或 `problems`，有问题时退出码为 1。读不了的包、缺少或读不懂的包内清单、不支持的压缩方式均报为 `unreadable_archive` 一类问题，不抛异常；专家包无法比对时只做项目包自查，不报镜像差异，因此检查器可直接用于未公开的专家包。
 
 打包工具没给非 ASCII 文件名打 UTF-8 标记时（Info-ZIP 即如此），客户端会把名字读成乱码，整包文件都像是丢了。这类名字先按原字节还原，再参与正常比对，另整包报一条 `undeclared_entry_encoding`，带涉及数量、一个还原后的名字和对应的乱码名；不会按文件数刷出一堆缺失与残留。遇到这一条说明打包工具不对，应用能正确标记名字的工具重打。两个存储名还原成同一个名字时报 `duplicate_entry_name`，不静默丢条目。
 

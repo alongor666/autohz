@@ -10,8 +10,9 @@ The mirrored trees must match exactly. Files only the project archive needs,
 such as its own AGENTS.md or a command stub outside the mirrored trees, are
 the project's business and are not reported.
 
-Nothing here knows which components exist. The caller passes an expected
-version, and the file inventory comes from the archives themselves.
+No component list is needed: the inventory comes from the archives, so this
+repository never holds one. A caller may pass one anyway, to catch a component
+that was never added to the archive at all.
 """
 
 import argparse
@@ -117,9 +118,27 @@ def avatar_entry(manifest):
     return normalize(manifest["avatar"])
 
 
-def check_expert(path, expect_version=None):
+def normalize_components(components):
+    """Deduplicate and normalize a declared inventory. An empty one declares nothing."""
+    if not components:
+        return None
+    return list(dict.fromkeys(normalize(entry) for entry in components))
+
+
+def load_components(path):
+    """Read a declared inventory, so a component that was never added is caught."""
+    entries = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or not entries or not all(
+        isinstance(entry, str) and entry.strip() for entry in entries
+    ):
+        raise ValueError("Expected a JSON array of non-empty component paths")
+    return normalize_components(entries)
+
+
+def check_expert(path, expect_version=None, components=None):
     """Check one expert archive on its own."""
     path = Path(path)
+    components = normalize_components(components)
     try:
         with ZipFile(path) as archive:
             names, problems = entry_names(archive)
@@ -139,12 +158,20 @@ def check_expert(path, expect_version=None):
             if not path.stem.endswith(f"-{version}"):
                 problems.append({"reason": "filename_version_mismatch",
                                  "filename": path.name, "version": version})
+            if components:
+                for component in components:
+                    if component not in names:
+                        problems.append({"reason": "missing_component", "path": component})
+                allowed = set(METADATA) | {avatar_entry(manifest), *components}
+                for name in sorted(names):
+                    if name not in allowed and not name.endswith("/"):
+                        problems.append({"reason": "stray_file", "path": name})
             return report(problems)
     except UNREADABLE as error:
         return report([{"reason": "unreadable_archive", "detail": str(error)}])
 
 
-def check_project(path, expert_path=None):
+def check_project(path, expert_path=None, components=None):
     """Check one project archive, optionally against the expert archive."""
     path = Path(path)
     try:
@@ -162,6 +189,20 @@ def check_project(path, expert_path=None):
                     problems.append({"reason": "unrewritten_readme_link",
                                      "detail": "no .codebuddy/ link"})
             if expert_path is None:
+                declared = normalize_components(components)
+                if declared:
+                    mirrors = {f".codebuddy/{component}" for component in declared}
+                    roots = {component.split("/", 1)[0] for component in declared}
+                    for component in declared:
+                        mirror = f".codebuddy/{component}"
+                        if mirror not in names:
+                            problems.append({"reason": "missing_mirror_file", "path": mirror})
+                    for name in sorted(names):
+                        if not name.startswith(".codebuddy/") or name.endswith("/"):
+                            continue
+                        relative = name[len(".codebuddy/"):]
+                        if name not in mirrors and relative.split("/", 1)[0] in roots:
+                            problems.append({"reason": "orphan_mirror_file", "path": name})
                 return report(problems)
             try:
                 expert = ZipFile(expert_path)
@@ -195,14 +236,15 @@ def check_project(path, expert_path=None):
         return report([{"reason": "unreadable_archive", "detail": str(error)}])
 
 
-def check(expert_path, project_path=None, expect_version=None):
+def check(expert_path, project_path=None, expect_version=None, components=None):
     """Check whichever archives the caller has, comparing only a readable pair."""
-    result = check_expert(expert_path, expect_version)
+    result = check_expert(expert_path, expect_version, components)
     if project_path is None:
         return result
     unreadable = any(problem["reason"] in BLOCKING for problem in result["problems"])
     problems = list(result["problems"])
-    problems.extend(check_project(project_path, None if unreadable else expert_path)["problems"])
+    problems.extend(check_project(project_path, None if unreadable else expert_path,
+                                  components)["problems"])
     return report(problems)
 
 
@@ -211,8 +253,16 @@ def main(argv=None):
     parser.add_argument("expert", type=Path)
     parser.add_argument("project", type=Path, nargs="?")
     parser.add_argument("--expect-version", help="version the manifest and filename must carry")
+    parser.add_argument("--components", type=Path,
+                        help="JSON array of component paths the archive must carry")
     arguments = parser.parse_args(argv)
-    result = check(arguments.expert, arguments.project, arguments.expect_version)
+    components = None
+    if arguments.components:
+        try:
+            components = load_components(arguments.components)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    result = check(arguments.expert, arguments.project, arguments.expect_version, components)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["status"] == "ok" else 1
 
