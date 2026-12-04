@@ -31,12 +31,55 @@ def report(problems):
     return {"status": "problems" if problems else "ok", "problems": problems}
 
 
+def declared_name(name):
+    """Recover a name written as UTF-8 without the UTF-8 flag of the archive.
+
+    A name that is already ASCII is returned as None. A genuine cp437 name only
+    collides when its bytes happen to form valid UTF-8, which double encoding
+    makes indistinguishable from a missing flag; such a name is rare and wrong
+    by one name, not by a file.
+    """
+    if name.isascii():
+        return None
+    try:
+        recovered = name.encode("cp437").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return None
+    return recovered if recovered != name else None
+
+
+def entry_names(archive):
+    """Map each intended name to the stored name reads must use.
+
+    Some tools, Info-ZIP among them, store UTF-8 names without setting the
+    UTF-8 flag. Readers then decode those bytes as cp437 and see mojibake, so
+    every such name looks missing. The stored name is kept for reads and an
+    encoding problem is reported once instead of per file.
+    """
+    names = {}
+    undeclared = []
+    problems = []
+    for info in archive.infolist():
+        intended = declared_name(info.filename)
+        if intended is not None:
+            undeclared.append(info.filename)
+        key = intended or info.filename
+        if key in names and names[key] != info.filename:
+            problems.append({"reason": "duplicate_entry_name", "path": key})
+            continue
+        names[key] = info.filename
+    if undeclared:
+        problems.insert(0, {"reason": "undeclared_entry_encoding", "count": len(undeclared),
+                            "example": declared_name(undeclared[0]), "stored": undeclared[0]})
+    return names, problems
+
+
 def read_manifest(archive, names):
     """Return the parsed manifest or the problem that prevents reading it."""
     if MANIFEST not in names:
         return None, [{"reason": "missing_manifest", "path": MANIFEST}]
     try:
-        manifest = json.loads(archive.read(MANIFEST).decode("utf-8"))
+        manifest = json.loads(archive.read(names[MANIFEST]).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         return None, [{"reason": "invalid_manifest", "detail": str(error)}]
     if not isinstance(manifest, dict):
@@ -79,8 +122,9 @@ def check_expert(path, expect_version=None):
     path = Path(path)
     try:
         with ZipFile(path) as archive:
-            names = set(archive.namelist())
-            manifest, problems = read_manifest(archive, names)
+            names, problems = entry_names(archive)
+            manifest, manifest_problems = read_manifest(archive, names)
+            problems.extend(manifest_problems)
             if manifest is None:
                 return report(problems)
             for entry in declared_files(manifest):
@@ -105,13 +149,12 @@ def check_project(path, expert_path=None):
     path = Path(path)
     try:
         with ZipFile(path) as archive:
-            names = set(archive.namelist())
-            problems = []
+            names, problems = entry_names(archive)
             for required in ("AGENTS.md", "README.md"):
                 if required not in names:
                     problems.append({"reason": "missing_project_file", "path": required})
             if "README.md" in names:
-                readme = archive.read("README.md").decode("utf-8", "replace")
+                readme = archive.read(names["README.md"]).decode("utf-8", "replace")
                 if "](skills/" in readme:
                     problems.append({"reason": "unrewritten_readme_link",
                                      "detail": "](skills/ remains"})
@@ -127,7 +170,7 @@ def check_project(path, expert_path=None):
                                  "detail": str(error)})
                 return report(problems)
             with expert:
-                expert_names = set(expert.namelist())
+                expert_names, _ = entry_names(expert)
                 expert_manifest, _ = read_manifest(expert, expert_names)
                 if expert_manifest is None:
                     return report(problems)
@@ -137,7 +180,7 @@ def check_project(path, expert_path=None):
                     mirror = f".codebuddy/{component}"
                     if mirror not in names:
                         problems.append({"reason": "missing_mirror_file", "path": mirror})
-                    elif expert.read(component) != archive.read(mirror):
+                    elif expert.read(expert_names[component]) != archive.read(names[mirror]):
                         problems.append({"reason": "diverged_mirror_file", "path": mirror})
                 expected = set(components) | set(METADATA) | set(avatar)
                 roots = {component.split("/", 1)[0] for component in components}
