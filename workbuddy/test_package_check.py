@@ -7,7 +7,7 @@ import unittest
 from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).parent))
-from package_check import check, check_expert, check_project, main
+from package_check import check, check_expert, check_project, entry_names, main
 
 
 MANIFEST = {
@@ -22,12 +22,29 @@ COMPONENTS = {
     "skills/demo/SKILL.md": "version: 0.2.0\n",
     "skills/demo/notes.md": "synthetic notes\n",
 }
+CHINESE = {"skills/demo/字段.md": "synthetic field\n"}
 
 
 def write_zip(path, entries):
     with ZipFile(path, "w", ZIP_DEFLATED) as archive:
         for name, content in entries.items():
             archive.writestr(name, content)
+    return path
+
+
+def drop_utf8_flags(path):
+    """Clear the UTF-8 name flag the way Info-ZIP builds such archives."""
+    data = bytearray(path.read_bytes())
+    for signature, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        index = 0
+        while True:
+            index = data.find(signature, index)
+            if index < 0:
+                break
+            flags = int.from_bytes(data[index + offset:index + offset + 2], "little") & ~0x800
+            data[index + offset:index + offset + 2] = flags.to_bytes(2, "little")
+            index += 4
+    path.write_bytes(bytes(data))
     return path
 
 
@@ -171,6 +188,46 @@ class PackageCheckTest(unittest.TestCase):
     def test_directory_entries_are_not_mirror_problems(self):
         project = self.project({".codebuddy/skills/": b"", ".codebuddy/skills/demo/": b""})
         self.assertEqual(check_project(project, self.expert()), {"status": "ok", "problems": []})
+
+    def test_non_ascii_names_survive_a_declared_encoding(self):
+        expert = self.expert(extra=CHINESE)
+        project = self.project({f".codebuddy/{path}": content for path, content in CHINESE.items()})
+        self.assertEqual(check(expert, project), {"status": "ok", "problems": []})
+
+    def test_names_without_utf8_flag_are_reported_once(self):
+        expert = drop_utf8_flags(self.expert(extra=CHINESE))
+        project = drop_utf8_flags(
+            self.project({f".codebuddy/{path}": content for path, content in CHINESE.items()})
+        )
+        reasons = self.reasons(check(expert, project))
+        self.assertEqual(reasons, ["undeclared_entry_encoding", "undeclared_entry_encoding"])
+        payload = check(expert, project)["problems"][0]
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["example"], "skills/demo/字段.md")
+
+    def test_recovered_names_drive_the_comparison(self):
+        expert = self.expert(extra=CHINESE)
+        project = drop_utf8_flags(
+            self.project({f".codebuddy/{path}": content for path, content in CHINESE.items()})
+        )
+        reasons = self.reasons(check(expert, project))
+        self.assertEqual(reasons, ["undeclared_entry_encoding"])
+        self.assertNotIn("missing_mirror_file", reasons)
+        self.assertNotIn("orphan_mirror_file", reasons)
+
+    def test_duplicate_intended_names_are_not_dropped_silently(self):
+        class Entry:
+            def __init__(self, name):
+                self.filename = name
+
+        class Archive:
+            def infolist(self):
+                return [Entry("a/字段.md"), Entry("a/σ¡ùµ«╡.md")]
+
+        names, problems = entry_names(Archive())
+        self.assertEqual([problem["reason"] for problem in problems],
+                         ["undeclared_entry_encoding", "duplicate_entry_name"])
+        self.assertEqual(names, {"a/字段.md": "a/字段.md"})
 
     def test_cli_exit_codes_follow_status(self):
         expert, project = self.expert(), self.project()
